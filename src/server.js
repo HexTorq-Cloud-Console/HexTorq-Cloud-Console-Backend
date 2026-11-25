@@ -18,6 +18,7 @@ import {
 import { redactSecrets, createLineRedactor } from './redact.js';
 import { resolveAgentStatus, heartbeatMeta, serializeAgent, serializeService, serializeServices } from './serializers.js';
 import { clientPm2Status, adminPm2Metrics, matchProcessesToServices, clientPm2Batch } from './pm2.js';
+import { cleanupDatabaseBackups, createDatabaseBackup, getDatabaseBackup, getDatabaseBackupFile, listDatabaseBackups, subscribeDatabaseBackup } from './databaseBackups.js';
 import { validateDeploymentEventOwnership, completionDecision, validateLogMessage } from './eventOwnership.js';
 import { buildAnalytics, resolveTimeZone } from './analytics.js';
 import {
@@ -505,6 +506,7 @@ const accessCreateSchema = z.object({
   sslMode: optionalAccessText,
   notes: optionalAccessText,
   enabled: z.boolean().optional(),
+  databaseBackupEnabled: z.boolean().optional(),
 });
 const accessUpdateSchema = z.object({
   type: accessTypeSchema.optional(),
@@ -518,6 +520,7 @@ const accessUpdateSchema = z.object({
   sslMode: optionalAccessText,
   notes: optionalAccessText,
   enabled: z.boolean().optional(),
+  databaseBackupEnabled: z.boolean().optional(),
 }).refine((value) => Object.keys(value).length > 0, { message: 'No changes supplied' });
 
 function cleanAccessText(value) {
@@ -555,6 +558,9 @@ function accessRecordValues(input, current = null) {
     sslMode,
     notes: input.notes !== undefined ? cleanAccessText(input.notes) : current?.notes ?? null,
     enabled: input.enabled ?? current?.enabled ?? true,
+    databaseBackupEnabled: type === 'DATABASE'
+      ? input.databaseBackupEnabled ?? current?.databaseBackupEnabled ?? false
+      : false,
   };
 }
 
@@ -635,6 +641,58 @@ app.get('/api/access/:accessId/reveal', requireAuth, async (req, res, next) => {
     if (result.limited) return res.status(429).json({ message: 'Too many reveal requests; try again shortly' });
     if (result.error) return res.status(500).json({ message: result.error });
     res.json({ accessId: access.id, password: result.password });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/database-backups/options', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
+    const client = await prisma.client.findUnique({ where: { id: req.user.clientId }, select: { databaseBackupEnabled: true } });
+    const accesses = await prisma.clientAccess.findMany({ where: { clientId: req.user.clientId, type: 'DATABASE', enabled: true }, orderBy: { label: 'asc' } });
+    const databases = accesses.flatMap((entry) => (entry.databaseBackupEnabled ? entry.databaseBackupDatabases : []).map((databaseName) => ({ id: `${entry.id}:${databaseName}`, accessId: entry.id, label: `${entry.label} - ${databaseName}`, host: entry.host, port: entry.port, databaseName, sslMode: entry.sslMode, backupEnabled: true })));
+    res.json({ enabled: Boolean(client?.databaseBackupEnabled), databases });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/database-backups', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
+    res.json({ backups: await listDatabaseBackups(prisma, req.user.clientId) });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/database-backups', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
+    const input = z.object({ databases: z.array(z.object({ accessId: z.string().min(1), databaseName: z.string().min(1) })).min(1).max(50) }).parse(req.body);
+    const backup = await createDatabaseBackup({ prisma, clientId: req.user.clientId, requestedBy: req.user.email, databases: input.databases, decryptPassword: decryptSecret });
+    await writeAudit(req.user.email, 'DATABASE_BACKUP_STARTED', 'DatabaseBackup', backup.id, { databaseCount: input.databases.length }, auditActor(req));
+    res.status(202).json({ backup });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ message: 'Select at least one database', issues: error.issues });
+    if (/not enabled|already running|selected databases/.test(error.message)) return res.status(409).json({ message: error.message });
+    next(error);
+  }
+});
+
+app.get('/api/database-backups/:backupId/stream', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
+    const backup = await getDatabaseBackup(prisma, req.params.backupId, req.user.clientId);
+    if (!backup) return res.status(404).json({ message: 'Backup not found' });
+    res.status(200).set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    res.write(`event: progress\ndata: ${JSON.stringify(backup)}\n\n`);
+    if (!['SUCCESS', 'PARTIAL', 'FAILED'].includes(backup.status)) subscribeDatabaseBackup(backup.id, res);
+    else res.end();
+  } catch (error) { next(error); }
+});
+
+app.get('/api/database-backups/:backupId/download', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
+    const file = await getDatabaseBackupFile(prisma, req.params.backupId, req.user.clientId);
+    if (!file?.archivePath || !['SUCCESS', 'PARTIAL'].includes(file.status)) return res.status(404).json({ message: 'Backup archive is not available' });
+    res.download(file.archivePath, file.archiveName || 'database-backup.zip');
   } catch (error) { next(error); }
 });
 
@@ -1535,6 +1593,47 @@ app.get('/api/admin/clients', requireAuth, requireSuperAdmin, async (_req, res, 
   } catch (error) { next(error); }
 });
 
+app.patch('/api/admin/clients/:clientId/database-backups', requireAuth, requireSuperAdmin, async (req, res, next) => {
+  try {
+    const input = z.object({ enabled: z.boolean() }).parse(req.body);
+    const client = await prisma.client.update({ where: { id: req.params.clientId }, data: { databaseBackupEnabled: input.enabled } });
+    await writeAudit(req.user.email, 'DATABASE_BACKUP_SETTING_UPDATED', 'Client', client.id, input);
+    res.json({ clientId: client.id, enabled: client.databaseBackupEnabled });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ message: 'enabled must be boolean' });
+    next(error);
+  }
+});
+
+app.patch('/api/admin/access/:accessId/database-backup', requireAuth, requireSuperAdmin, async (req, res, next) => {
+  try {
+    const input = z.object({ enabled: z.boolean() }).parse(req.body);
+    const access = await prisma.clientAccess.findUnique({ where: { id: req.params.accessId } });
+    if (!access || access.type !== 'DATABASE') return res.status(404).json({ message: 'Database access entry not found' });
+    const updated = await prisma.clientAccess.update({ where: { id: access.id }, data: { databaseBackupEnabled: input.enabled } });
+    await writeAudit(req.user.email, 'DATABASE_BACKUP_ACCESS_UPDATED', 'ClientAccess', access.id, input, { actorRole: req.user.role, clientId: access.clientId });
+    res.json({ accessId: updated.id, enabled: updated.databaseBackupEnabled });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ message: 'enabled must be boolean' });
+    next(error);
+  }
+});
+
+app.patch('/api/admin/access/:accessId/database-backup-targets', requireAuth, requireSuperAdmin, async (req, res, next) => {
+  try {
+    const input = z.object({ databaseNames: z.array(z.string().trim().min(1).max(120)).max(100) }).parse(req.body);
+    const access = await prisma.clientAccess.findUnique({ where: { id: req.params.accessId } });
+    if (!access || access.type !== 'DATABASE') return res.status(404).json({ message: 'Database access entry not found' });
+    const databaseNames = [...new Set(input.databaseNames)];
+    const updated = await prisma.clientAccess.update({ where: { id: access.id }, data: { databaseBackupDatabases: databaseNames } });
+    await writeAudit(req.user.email, 'DATABASE_BACKUP_TARGETS_UPDATED', 'ClientAccess', access.id, { databaseNames }, { actorRole: req.user.role, clientId: access.clientId });
+    res.json({ accessId: updated.id, databaseNames: updated.databaseBackupDatabases });
+  } catch (error) {
+    if (error instanceof z.ZodError) return res.status(400).json({ message: 'Invalid database target list' });
+    next(error);
+  }
+});
+
 app.get('/api/templates', requireAuth, (_req, res) => {
   res.json({ templates: serviceTemplates });
 });
@@ -2412,3 +2511,5 @@ async function removeExpiredDeploymentLogs() {
 
 removeExpiredDeploymentLogs().catch((error) => console.error('Log retention cleanup failed:', error.message));
 setInterval(() => removeExpiredDeploymentLogs().catch((error) => console.error('Log retention cleanup failed:', error.message)), 60 * 60 * 1000).unref();
+cleanupDatabaseBackups(prisma).catch((error) => console.error('Database backup retention cleanup failed:', error.message));
+setInterval(() => cleanupDatabaseBackups(prisma).catch((error) => console.error('Database backup retention cleanup failed:', error.message)), 6 * 60 * 60 * 1000).unref();

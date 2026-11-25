@@ -24,6 +24,21 @@ enum AccessType {
   DATABASE
 }
 
+enum DatabaseBackupStatus {
+  QUEUED
+  RUNNING
+  SUCCESS
+  PARTIAL
+  FAILED
+}
+
+enum DatabaseBackupItemStatus {
+  QUEUED
+  RUNNING
+  SUCCESS
+  FAILED
+}
+
 enum WebhookRunSource {
   MANUAL
   SCHEDULED
@@ -55,6 +70,7 @@ model Client {
   webhookScheduleIntervalDays Int?
   webhookScheduleNextRunAt    DateTime?
   webhookScheduleLastRunAt    DateTime?
+  databaseBackupEnabled       Boolean            @default(false)
   createdAt                   DateTime           @default(now())
   updatedAt                   DateTime           @updatedAt
   services                    Service[]
@@ -63,6 +79,7 @@ model Client {
   pushSubscriptions           PushSubscription[]
   notificationPreferences     NotificationPreference[]
   notifications               Notification[]
+  databaseBackups             DatabaseBackup[]
 
   @@index([webhookScheduleEnabled, webhookScheduleNextRunAt])
 }
@@ -161,15 +178,58 @@ model ClientAccess {
   passwordEncrypted String
   path              String?
   databaseName      String?
+  databaseBackupDatabases String[] @default([])
   sslMode           String?
   notes             String?
   enabled           Boolean    @default(true)
+  databaseBackupEnabled Boolean  @default(false)
   createdAt         DateTime   @default(now())
   updatedAt         DateTime   @updatedAt
   client            Client     @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  backupItems       DatabaseBackupItem[]
 
   @@index([clientId])
   @@index([clientId, type])
+}
+
+model DatabaseBackup {
+  id                 String               @id @default(cuid())
+  clientId           String
+  requestedBy        String?
+  status             DatabaseBackupStatus @default(QUEUED)
+  archiveName        String?
+  archivePath        String?
+  totalDatabases     Int                  @default(0)
+  completedDatabases Int                  @default(0)
+  failedDatabases    Int                  @default(0)
+  failureReason      String?
+  startedAt          DateTime             @default(now())
+  completedAt        DateTime?
+  createdAt          DateTime             @default(now())
+  client             Client               @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  items              DatabaseBackupItem[]
+
+  @@index([clientId, createdAt])
+  @@index([status, createdAt])
+}
+
+model DatabaseBackupItem {
+  id           String                   @id @default(cuid())
+  backupId     String
+  accessId     String
+  label        String
+  databaseName String
+  status       DatabaseBackupItemStatus  @default(QUEUED)
+  message      String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  durationMs   Int?
+  createdAt    DateTime                  @default(now())
+  backup       DatabaseBackup            @relation(fields: [backupId], references: [id], onDelete: Cascade)
+  access       ClientAccess              @relation(fields: [accessId], references: [id])
+
+  @@index([backupId, createdAt])
+  @@index([accessId])
 }
 
 model WebhookHealthRun {
