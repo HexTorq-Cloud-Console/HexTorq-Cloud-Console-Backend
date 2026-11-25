@@ -5,6 +5,8 @@ import helmet from 'helmet';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { z } from 'zod';
 import { PrismaClient } from '@prisma/client';
 import { OAuth2Client } from 'google-auth-library';
@@ -692,7 +694,14 @@ app.get('/api/database-backups/:backupId/download', requireAuth, async (req, res
     if (req.user.role !== 'CLIENT') return res.status(403).json({ message: 'Client access required' });
     const file = await getDatabaseBackupFile(prisma, req.params.backupId, req.user.clientId);
     if (!file?.archivePath || !['SUCCESS', 'PARTIAL'].includes(file.status)) return res.status(404).json({ message: 'Backup archive is not available' });
-    res.download(file.archivePath, file.archiveName || 'database-backup.zip');
+    const archiveStat = await stat(file.archivePath).catch(() => null);
+    if (!archiveStat?.isFile()) return res.status(404).json({ message: 'Backup archive file is missing' });
+    res.status(200).set({
+      'Content-Type': 'application/zip',
+      'Content-Length': String(archiveStat.size),
+      'Content-Disposition': `attachment; filename="${(file.archiveName || 'database-backup.zip').replace(/["\\\r\n]/g, '')}"`,
+    });
+    createReadStream(file.archivePath).on('error', next).pipe(res);
   } catch (error) { next(error); }
 });
 
