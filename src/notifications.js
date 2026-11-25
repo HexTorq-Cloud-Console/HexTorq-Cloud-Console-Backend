@@ -48,6 +48,13 @@ export function frontendUrl() {
   return (process.env.FRONTEND_URL || 'https://cloud-console.hextorq.tech').replace(/\/$/, '');
 }
 
+/** Turn a stored relative path into an absolute console URL (for push payloads). */
+export function absoluteUrl(path) {
+  if (!path) return `${frontendUrl()}/alerts`;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${frontendUrl()}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 let vapidReady = false;
 
 function ensureVapid() {
@@ -238,7 +245,10 @@ export async function createEventNotifications(prisma, {
       if (!subscriptions.length) continue;
 
       const push = await deliverPush(subscriptions, {
-        title, body, url: metadata?.url || `${frontendUrl()}/alerts`, tag: dedupeKey || undefined,
+        // The push payload carries an absolute URL (the service worker resolves
+        // it against the console origin) while the stored metadata stays
+        // relative for in-app navigation.
+        title, body, url: absoluteUrl(metadata?.url), tag: dedupeKey || undefined,
         status: metadata?.status || null, serviceId: metadata?.serviceId || null, deploymentId: resourceId || null,
       }, {
         onExpired: async (subscription) => {
@@ -272,7 +282,9 @@ export async function dispatchDeploymentNotification({ prisma, event, status, se
     title: payload.title,
     body: payload.body,
     metadata: {
-      url: `${frontendUrl()}/deployments?deployment=${encodeURIComponent(deployment.id)}`,
+      // Relative path: the console may be served from more than one host, and an
+      // in-app click must stay on the origin the user is already signed in to.
+      url: `/deployments?deployment=${encodeURIComponent(deployment.id)}`,
       serviceId: service.id,
       serviceName: service.name,
       runId: deployment.runId,
@@ -337,13 +349,13 @@ export async function createTestNotification({ prisma, scopeKey, clientId, userE
     type: payload.type,
     title: payload.title,
     body: payload.body,
-    metadata: { url: `${frontendUrl()}/alerts` },
+    metadata: { url: '/alerts' },
     resourceType: null,
     resourceId: null,
     dedupeKey: `test:${scopeKey}:${Date.now()}`,
   });
   const subscriptions = await prisma.pushSubscription.findMany({ where: { scopeKey } });
-  const push = await deliverPush(subscriptions, { ...payload, url: `${frontendUrl()}/alerts`, tag: `test-${scopeKey}` }, {
+  const push = await deliverPush(subscriptions, { ...payload, url: absoluteUrl('/alerts'), tag: `test-${scopeKey}` }, {
     onExpired: async (subscription) => {
       await prisma.pushSubscription.deleteMany({ where: { endpoint: subscription.endpoint } });
     },
