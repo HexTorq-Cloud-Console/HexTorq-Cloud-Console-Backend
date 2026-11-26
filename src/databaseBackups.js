@@ -21,6 +21,7 @@ function serializeBackup(backup) {
     requestedBy: backup.requestedBy,
     status: backup.status,
     archiveName: backup.archiveName,
+    archiveSizeBytes: backup.archiveSizeBytes,
     totalDatabases: backup.totalDatabases,
     completedDatabases: backup.completedDatabases,
     failedDatabases: backup.failedDatabases,
@@ -38,6 +39,7 @@ function serializeBackup(backup) {
       startedAt: item.startedAt,
       completedAt: item.completedAt,
       durationMs: item.durationMs,
+      sizeBytes: item.sizeBytes,
     })),
   };
 }
@@ -96,7 +98,8 @@ async function runBackup({ prisma, backupId, decryptPassword }) {
       if (!access) throw new Error('Database credential no longer exists');
       await dumpOne(access, outputFile, decryptPassword);
       sqlFiles.push(outputFile);
-      await prisma.databaseBackupItem.update({ where: { id: item.id }, data: { status: 'SUCCESS', message: 'Database dump completed', completedAt: new Date(), durationMs: Date.now() - startedAt.getTime() } });
+      const dumpSize = await fs.stat(outputFile);
+      await prisma.databaseBackupItem.update({ where: { id: item.id }, data: { status: 'SUCCESS', message: 'Database dump completed', completedAt: new Date(), durationMs: Date.now() - startedAt.getTime(), sizeBytes: dumpSize.size } });
       await prisma.databaseBackup.update({ where: { id: backupId }, data: { completedDatabases: { increment: 1 } } });
     } catch (error) {
       await prisma.databaseBackupItem.update({ where: { id: item.id }, data: { status: 'FAILED', message: String(error.message || 'Database dump failed').slice(0, 1000), completedAt: new Date(), durationMs: Date.now() - startedAt.getTime() } });
@@ -110,7 +113,8 @@ async function runBackup({ prisma, backupId, decryptPassword }) {
   try {
     if (sqlFiles.length) {
       await runCommand('zip', ['-q', '-j', archivePath, ...sqlFiles]);
-      await prisma.databaseBackup.update({ where: { id: backupId }, data: { archiveName: finalName, archivePath, status: sqlFiles.length === backup.items.length ? 'SUCCESS' : 'PARTIAL', completedAt: new Date() } });
+      const archiveSize = await fs.stat(archivePath);
+      await prisma.databaseBackup.update({ where: { id: backupId }, data: { archiveName: finalName, archivePath, archiveSizeBytes: archiveSize.size, status: sqlFiles.length === backup.items.length ? 'SUCCESS' : 'PARTIAL', completedAt: new Date() } });
     } else {
       await prisma.databaseBackup.update({ where: { id: backupId }, data: { status: 'FAILED', failureReason: 'All database dumps failed', completedAt: new Date() } });
     }
