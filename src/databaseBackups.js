@@ -69,10 +69,14 @@ function runCommand(command, args, options = {}) {
   });
 }
 
-async function dumpOne(access, outputFile, decryptPassword) {
+async function dumpOne(access, databaseName, outputFile, decryptPassword) {
   const password = decryptPassword(access.passwordEncrypted);
-  const args = ['--no-password', '--format=plain', '--host', access.host, '--port', String(access.port), '--username', access.username, '--dbname', access.databaseName, '--file', outputFile];
+  // A single credential can serve several databases. Always use the selected
+  // target, never the credential's optional/default maintenance database.
+  const args = ['--no-password', '--format=plain', '--host', access.host, '--port', String(access.port), '--username', access.username, '--dbname', databaseName, '--file', outputFile];
   const env = { ...process.env, PGPASSWORD: password, PGSSLMODE: String(access.sslMode || 'prefer').toLowerCase() };
+  delete env.PGDATABASE;
+  delete env.PGSERVICE;
   await runCommand('pg_dump', args, { env });
 }
 
@@ -96,7 +100,7 @@ async function runBackup({ prisma, backupId, decryptPassword }) {
       const outputFile = path.join(workDirectory, filename);
       const access = await prisma.clientAccess.findUnique({ where: { id: item.accessId } });
       if (!access) throw new Error('Database credential no longer exists');
-      await dumpOne(access, outputFile, decryptPassword);
+      await dumpOne(access, item.databaseName, outputFile, decryptPassword);
       sqlFiles.push(outputFile);
       const dumpSize = await fs.stat(outputFile);
       await prisma.databaseBackupItem.update({ where: { id: item.id }, data: { status: 'SUCCESS', message: 'Database dump completed', completedAt: new Date(), durationMs: Date.now() - startedAt.getTime(), sizeBytes: dumpSize.size } });
